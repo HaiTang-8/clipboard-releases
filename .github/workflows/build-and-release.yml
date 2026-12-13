@@ -1,0 +1,536 @@
+name: Build and Release Clipboard Manager
+
+on:
+  repository_dispatch:
+    types:
+      - build-release
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Private source ref (tag, branch, or commit SHA)'
+        required: true
+        default: 'main'
+        type: string
+      win_x64:
+        description: 'Build Windows x64'
+        required: false
+        default: true
+        type: boolean
+      win_ia32:
+        description: 'Build Windows ia32'
+        required: false
+        default: false
+        type: boolean
+      win_arm64:
+        description: 'Build Windows arm64'
+        required: false
+        default: false
+        type: boolean
+      mac_arm64:
+        description: 'Build macOS Apple Silicon (arm64)'
+        required: false
+        default: true
+        type: boolean
+      mac_x64:
+        description: 'Build macOS Intel (x64)'
+        required: false
+        default: true
+        type: boolean
+      mac_universal:
+        description: 'Build macOS Universal (x64 + arm64)'
+        required: false
+        default: false
+        type: boolean
+      create_release:
+        description: 'Publish GitHub Release in this public repo'
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: 'Release tag (e.g. v1.4.5; tags with "-" are marked prerelease)'
+        required: false
+        default: ''
+        type: string
+      release_notes:
+        description: 'Optional public release notes'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-release-${{ github.event.client_payload.release_tag || github.event.inputs.release_tag || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  PRIVATE_SOURCE_REPO: ${{ vars.PRIVATE_SOURCE_REPO || 'HaiTang-8/clipboard' }}
+
+jobs:
+  configure:
+    name: Validate inputs and build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      source-ref: ${{ steps.parse.outputs.source-ref }}
+      win-arches: ${{ steps.parse.outputs.win-arches }}
+      has-win: ${{ steps.parse.outputs.has-win }}
+      mac-matrix: ${{ steps.parse.outputs.mac-matrix }}
+      has-mac: ${{ steps.parse.outputs.has-mac }}
+      create-release: ${{ steps.parse.outputs.create-release }}
+      release-tag: ${{ steps.parse.outputs.release-tag }}
+      prerelease: ${{ steps.parse.outputs.prerelease }}
+      release-notes-b64: ${{ steps.parse.outputs.release-notes-b64 }}
+    steps:
+      - id: parse
+        uses: actions/github-script@v7
+        env:
+          HAS_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN != '' }}
+          HAS_LICENSE_URL: ${{ secrets.CLIPBOARD_LICENSE_SERVER_URL != '' }}
+          HAS_LICENSE_PUBKEY: ${{ secrets.CLIPBOARD_LICENSE_PUBLIC_KEY != '' }}
+          HAS_LICENSE_TRANSPORT_PUBKEY: ${{ secrets.CLIPBOARD_LICENSE_TRANSPORT_PUBLIC_KEY != '' }}
+        with:
+          script: |
+            const missingSecrets = [];
+            if (process.env.HAS_SOURCE_TOKEN !== 'true') missingSecrets.push('PRIVATE_SOURCE_TOKEN');
+            if (process.env.HAS_LICENSE_URL !== 'true') missingSecrets.push('CLIPBOARD_LICENSE_SERVER_URL');
+            if (process.env.HAS_LICENSE_PUBKEY !== 'true') missingSecrets.push('CLIPBOARD_LICENSE_PUBLIC_KEY');
+            if (process.env.HAS_LICENSE_TRANSPORT_PUBKEY !== 'true') missingSecrets.push('CLIPBOARD_LICENSE_TRANSPORT_PUBLIC_KEY');
+            if (missingSecrets.length > 0) {
+              core.setFailed(`Missing required repository secrets: ${missingSecrets.join(', ')}`);
+              return;
+            }
+
+            const sourceRepo = (process.env.PRIVATE_SOURCE_REPO || '').trim();
+            if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(sourceRepo)) {
+              core.setFailed(`Invalid PRIVATE_SOURCE_REPO: ${sourceRepo}`);
+              return;
+            }
+
+            const isTrue = (v) => v === true || v === 'true';
+            const allowedWin = new Set(['x64', 'ia32', 'arm64']);
+            const macRunners = {
+              arm64: 'macos-latest',
+              x64: 'macos-15-intel',
+              universal: 'macos-latest'
+            };
+
+            let sourceRef = '';
+            let winArches = [];
+            let macArches = [];
+            let createRelease = false;
+            let releaseTag = '';
+            let prerelease = false;
+            let releaseNotes = '';
+
+            if (context.eventName === 'repository_dispatch') {
+              const p = context.payload.client_payload || {};
+              sourceRef = String(p.source_ref || '').trim();
+              if (Array.isArray(p.win_arches)) {
+                winArches = [...new Set(p.win_arches.map((a) => String(a).trim()).filter((a) => allowedWin.has(a)))];
+              }
+              if (Array.isArray(p.mac_arches)) {
+                macArches = [...new Set(p.mac_arches.map((a) => String(a).trim()).filter((a) => Object.prototype.hasOwnProperty.call(macRunners, a)))];
+              }
+              createRelease = isTrue(p.create_release);
+              releaseTag = String(p.release_tag || '').trim();
+              prerelease = createRelease && (isTrue(p.prerelease) || releaseTag.includes('-'));
+              releaseNotes = String(p.release_notes || '').trim().slice(0, 8000);
+            } else {
+              const inputs = context.payload.inputs || {};
+              sourceRef = String(inputs.source_ref || '').trim();
+              if (isTrue(inputs.win_x64)) winArches.push('x64');
+              if (isTrue(inputs.win_ia32)) winArches.push('ia32');
+              if (isTrue(inputs.win_arm64)) winArches.push('arm64');
+              if (isTrue(inputs.mac_arm64)) macArches.push('arm64');
+              if (isTrue(inputs.mac_x64)) macArches.push('x64');
+              if (isTrue(inputs.mac_universal)) macArches.push('universal');
+              createRelease = isTrue(inputs.create_release);
+              releaseTag = String(inputs.release_tag || '').trim();
+              prerelease = createRelease && releaseTag.includes('-');
+              releaseNotes = String(inputs.release_notes || '').trim().slice(0, 8000);
+            }
+
+            const validRef =
+              /^[A-Za-z0-9._/-]+$/.test(sourceRef) &&
+              !sourceRef.includes('..') &&
+              !sourceRef.startsWith('-') &&
+              !sourceRef.startsWith('/') &&
+              !sourceRef.endsWith('/');
+            if (!validRef) {
+              core.setFailed(`Invalid source_ref: "${sourceRef}"`);
+              return;
+            }
+
+            if (winArches.length === 0 && macArches.length === 0) {
+              core.setFailed('At least one Windows or macOS architecture must be selected.');
+              return;
+            }
+
+            const tagPattern = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+            if (createRelease && !tagPattern.test(releaseTag)) {
+              core.setFailed(`Invalid release_tag: "${releaseTag}" (expected vX.Y.Z or vX.Y.Z-prerelease)`);
+              return;
+            }
+
+            const macMatrix = macArches.map((arch) => ({ arch, runner: macRunners[arch] }));
+
+            core.setOutput('source-ref', sourceRef);
+            core.setOutput('win-arches', JSON.stringify(winArches));
+            core.setOutput('has-win', String(winArches.length > 0));
+            core.setOutput('mac-matrix', JSON.stringify(macMatrix));
+            core.setOutput('has-mac', String(macMatrix.length > 0));
+            core.setOutput('create-release', String(createRelease));
+            core.setOutput('release-tag', createRelease ? releaseTag : '');
+            core.setOutput('prerelease', String(prerelease));
+            core.setOutput('release-notes-b64', Buffer.from(releaseNotes, 'utf8').toString('base64'));
+
+  build-windows:
+    needs: configure
+    name: Build Windows ${{ matrix.arch }}
+    runs-on: windows-latest
+    if: needs.configure.outputs.has-win == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.configure.outputs.win-arches) }}
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_SOURCE_REPO }}
+          ref: ${{ needs.configure.outputs.source-ref }}
+          token: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          path: src-build
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: src-build/package-lock.json
+
+      - name: Verify version and configure Windows target
+        shell: bash
+        working-directory: src-build
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          CREATE_RELEASE: ${{ needs.configure.outputs.create-release }}
+          RELEASE_TAG: ${{ needs.configure.outputs.release-tag }}
+        run: |
+          rm -rf release
+          node - <<'NODE'
+          const fs = require('fs');
+          const pkgPath = 'package.json';
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+          const expectedTag = `v${String(pkg.version || '').trim()}`;
+          if (process.env.CREATE_RELEASE === 'true' && process.env.RELEASE_TAG !== expectedTag) {
+            console.error(`Release tag (${process.env.RELEASE_TAG}) does not match package.json version (${expectedTag}).`);
+            process.exit(1);
+          }
+          const arch = process.env.TARGET_ARCH;
+          const targets = pkg?.build?.win?.target;
+          if (Array.isArray(targets)) {
+            pkg.build.win.target = targets.map((target) => (
+              typeof target === 'string' ? { target, arch: [arch] } : { ...target, arch: [arch] }
+            ));
+            fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
+          }
+          NODE
+
+      - name: Install dependencies
+        working-directory: src-build
+        run: npm install --no-audit --no-fund
+
+      - name: Build renderer assets
+        working-directory: src-build
+        run: npm run build
+
+      - name: Write and verify license-config.json
+        shell: bash
+        working-directory: src-build
+        env:
+          CLIPBOARD_LICENSE_SERVER_URL: ${{ secrets.CLIPBOARD_LICENSE_SERVER_URL }}
+          CLIPBOARD_LICENSE_PUBLIC_KEY: ${{ secrets.CLIPBOARD_LICENSE_PUBLIC_KEY }}
+          CLIPBOARD_LICENSE_TRANSPORT_PUBLIC_KEY: ${{ secrets.CLIPBOARD_LICENSE_TRANSPORT_PUBLIC_KEY }}
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const config = {
+            licenseServerUrl: (process.env.CLIPBOARD_LICENSE_SERVER_URL || '').trim(),
+            publicKey: (process.env.CLIPBOARD_LICENSE_PUBLIC_KEY || '').replace(/\\n/g, '\n').trim(),
+            transportPublicKey: (process.env.CLIPBOARD_LICENSE_TRANSPORT_PUBLIC_KEY || '').replace(/\\n/g, '\n').trim()
+          };
+          fs.writeFileSync('license-config.json', JSON.stringify(config, null, 2) + '\n');
+          NODE
+          npm run verify:license-config
+
+      - name: Package Windows ${{ matrix.arch }}
+        working-directory: src-build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --win --${{ matrix.arch }} --publish=never
+
+      - name: Upload Windows ${{ matrix.arch }} artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            src-build/release/*.exe
+            src-build/release/*.zip
+
+      - name: Cleanup private source
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path 'src-build') {
+            Remove-Item -LiteralPath 'src-build' -Recurse -Force
+          }
+
+  build-macos:
+    needs: configure
+    name: Build macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    if: needs.configure.outputs.has-mac == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.configure.outputs.mac-matrix) }}
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_SOURCE_REPO }}
+          ref: ${{ needs.configure.outputs.source-ref }}
+          token: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          path: src-build
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: src-build/package-lock.json
+
+      - name: Verify version and macOS native watcher
+        shell: bash
+        working-directory: src-build
+        env:
+          CREATE_RELEASE: ${{ needs.configure.outputs.create-release }}
+          RELEASE_TAG: ${{ needs.configure.outputs.release-tag }}
+        run: |
+          rm -rf release
+          node - <<'NODE'
+          const fs = require('fs');
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const expectedTag = `v${String(pkg.version || '').trim()}`;
+          if (process.env.CREATE_RELEASE === 'true' && process.env.RELEASE_TAG !== expectedTag) {
+            console.error(`Release tag (${process.env.RELEASE_TAG}) does not match package.json version (${expectedTag}).`);
+            process.exit(1);
+          }
+          NODE
+          test -f native/macos/clipboard-watcher
+          chmod +x native/macos/clipboard-watcher
+
+      - name: Install dependencies
+        working-directory: src-build
+        run: npm install --no-audit --no-fund
+
+      - name: Build renderer assets
+        working-directory: src-build
+        run: npm run build
+
+      - name: Write and verify license-config.json
+        shell: bash
+        working-directory: src-build
+        env:
+          CLIPBOARD_LICENSE_SERVER_URL: ${{ secrets.CLIPBOARD_LICENSE_SERVER_URL }}
+          CLIPBOARD_LICENSE_PUBLIC_KEY: ${{ secrets.CLIPBOARD_LICENSE_PUBLIC_KEY }}
+          CLIPBOARD_LICENSE_TRANSPORT_PUBLIC_KEY: ${{ secrets.CLIPBOARD_LICENSE_TRANSPORT_PUBLIC_KEY }}
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const config = {
+            licenseServerUrl: (process.env.CLIPBOARD_LICENSE_SERVER_URL || '').trim(),
+            publicKey: (process.env.CLIPBOARD_LICENSE_PUBLIC_KEY || '').replace(/\\n/g, '\n').trim(),
+            transportPublicKey: (process.env.CLIPBOARD_LICENSE_TRANSPORT_PUBLIC_KEY || '').replace(/\\n/g, '\n').trim()
+          };
+          fs.writeFileSync('license-config.json', JSON.stringify(config, null, 2) + '\n');
+          NODE
+          npm run verify:license-config
+
+      - name: Package macOS ${{ matrix.arch }}
+        working-directory: src-build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --mac --${{ matrix.arch }} --publish=never
+
+      - name: Upload macOS ${{ matrix.arch }} artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            src-build/release/*.zip
+            src-build/release/*.dmg
+
+      - name: Cleanup private source
+        if: always()
+        shell: bash
+        run: rm -rf src-build
+
+  release:
+    needs: [configure, build-windows, build-macos]
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    if: >-
+      always() &&
+      needs.configure.result == 'success' &&
+      needs.configure.outputs.create-release == 'true' &&
+      (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') &&
+      (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') &&
+      (needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+
+      - name: Collect release assets and checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.configure.outputs.release-tag }}
+          RELEASE_NOTES_B64: ${{ needs.configure.outputs.release-notes-b64 }}
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          shopt -s nullglob
+          count=0
+          for f in dist-artifacts/*/*; do
+            [ -f "$f" ] || continue
+            base=$(basename "$f")
+            case "$base" in
+              *.exe|*.zip|*.dmg) ;;
+              *)
+                echo "Rejected unexpected artifact: $base" >&2
+                exit 1
+                ;;
+            esac
+            if [ -e "release-assets/$base" ]; then
+              echo "Duplicate artifact filename detected: $base" >&2
+              exit 1
+            fi
+            cp "$f" "release-assets/$base"
+            count=$((count + 1))
+          done
+
+          if [ "$count" -eq 0 ]; then
+            echo "No release assets collected." >&2
+            exit 1
+          fi
+
+          (cd release-assets && sha256sum * > ../new-sums.txt)
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release download "$RELEASE_TAG" -p SHA256SUMS.txt -O prev-sums.txt 2>/dev/null || true
+          fi
+
+          node - <<'NODE'
+          const fs = require('fs');
+          const map = new Map();
+          const load = (file) => {
+            if (!fs.existsSync(file)) return;
+            for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+              const m = /^([0-9a-f]{64})\s+\*?(.+)$/.exec(line.trim());
+              if (m) map.set(m[2], m[1]);
+            }
+          };
+          load('prev-sums.txt');
+          load('new-sums.txt');
+          const lines = [...map.entries()]
+            .sort((a, b) => a[0].localeCompare(b[0]))
+            .map(([name, hash]) => `${hash}  ${name}`);
+          fs.writeFileSync('release-assets/SHA256SUMS.txt', lines.join('\n') + '\n');
+
+          const notes = Buffer.from(process.env.RELEASE_NOTES_B64 || '', 'base64').toString('utf8').trim();
+          const sections = [];
+          if (notes) {
+            sections.push(notes);
+          } else {
+            sections.push(`Clipboard Manager \`${process.env.RELEASE_TAG}\` 官方桌面端安装包。`);
+          }
+          sections.push('### 校验和\n下载后可使用 `SHA256SUMS.txt` 校验安装包完整性。');
+          fs.writeFileSync('release-body.md', sections.join('\n\n') + '\n');
+          NODE
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.configure.outputs.release-tag }}
+          PRERELEASE: ${{ needs.configure.outputs.prerelease }}
+          RELEASE_NOTES_B64: ${{ needs.configure.outputs.release-notes-b64 }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+            if [ -n "$RELEASE_NOTES_B64" ]; then
+              gh release edit "$RELEASE_TAG" --notes-file release-body.md
+            fi
+          else
+            args=(
+              release create "$RELEASE_TAG" release-assets/*
+              --title "Clipboard Manager $RELEASE_TAG"
+              --notes-file release-body.md
+            )
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh "${args[@]}"
+          fi
+
+  summary:
+    needs: [configure, build-windows, build-macos, release]
+    name: Build Summary
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Write job summary
+        shell: bash
+        env:
+          WIN_RESULT: ${{ needs.build-windows.result }}
+          MAC_RESULT: ${{ needs.build-macos.result }}
+          RELEASE_RESULT: ${{ needs.release.result }}
+          RELEASE_TAG: ${{ needs.configure.outputs.release-tag }}
+          CREATE_RELEASE: ${{ needs.configure.outputs.create-release }}
+          REPO: ${{ github.repository }}
+        run: |
+          {
+            echo "## Clipboard Manager Build Summary"
+            echo ""
+            echo "| Stage | Status |"
+            echo "|---|---|"
+            echo "| Windows | ${WIN_RESULT} |"
+            echo "| macOS | ${MAC_RESULT} |"
+            echo "| Release | ${RELEASE_RESULT} |"
+            if [ "${CREATE_RELEASE}" = "true" ] && [ "${RELEASE_RESULT}" = "success" ]; then
+              echo ""
+              echo "Release URL: https://github.com/${REPO}/releases/tag/${RELEASE_TAG}"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
