@@ -85,14 +85,14 @@ jobs:
       - id: parse
         uses: actions/github-script@v7
         env:
-          HAS_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN != '' }}
+          HAS_SOURCE_KEY: ${{ secrets.PRIVATE_SOURCE_DEPLOY_KEY != '' }}
           HAS_LICENSE_URL: ${{ secrets.CLIPBOARD_LICENSE_SERVER_URL != '' }}
           HAS_LICENSE_PUBKEY: ${{ secrets.CLIPBOARD_LICENSE_PUBLIC_KEY != '' }}
           HAS_LICENSE_TRANSPORT_PUBKEY: ${{ secrets.CLIPBOARD_LICENSE_TRANSPORT_PUBLIC_KEY != '' }}
         with:
           script: |
             const missingSecrets = [];
-            if (process.env.HAS_SOURCE_TOKEN !== 'true') missingSecrets.push('PRIVATE_SOURCE_TOKEN');
+            if (process.env.HAS_SOURCE_KEY !== 'true') missingSecrets.push('PRIVATE_SOURCE_DEPLOY_KEY');
             if (process.env.HAS_LICENSE_URL !== 'true') missingSecrets.push('CLIPBOARD_LICENSE_SERVER_URL');
             if (process.env.HAS_LICENSE_PUBKEY !== 'true') missingSecrets.push('CLIPBOARD_LICENSE_PUBLIC_KEY');
             if (process.env.HAS_LICENSE_TRANSPORT_PUBKEY !== 'true') missingSecrets.push('CLIPBOARD_LICENSE_TRANSPORT_PUBLIC_KEY');
@@ -200,7 +200,7 @@ jobs:
         with:
           repository: ${{ env.PRIVATE_SOURCE_REPO }}
           ref: ${{ needs.configure.outputs.source-ref }}
-          token: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          ssh-key: ${{ secrets.PRIVATE_SOURCE_DEPLOY_KEY }}
           path: src-build
           fetch-depth: 1
           persist-credentials: false
@@ -307,7 +307,7 @@ jobs:
         with:
           repository: ${{ env.PRIVATE_SOURCE_REPO }}
           ref: ${{ needs.configure.outputs.source-ref }}
-          token: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          ssh-key: ${{ secrets.PRIVATE_SOURCE_DEPLOY_KEY }}
           path: src-build
           fetch-depth: 1
           persist-credentials: false
