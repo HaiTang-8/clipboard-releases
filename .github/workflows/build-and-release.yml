@@ -16,11 +16,6 @@ on:
         required: false
         default: true
         type: boolean
-      win_ia32:
-        description: 'Build Windows ia32'
-        required: false
-        default: false
-        type: boolean
       win_arm64:
         description: 'Build Windows arm64'
         required: false
@@ -108,7 +103,7 @@ jobs:
             }
 
             const isTrue = (v) => v === true || v === 'true';
-            const allowedWin = new Set(['x64', 'ia32', 'arm64']);
+            const allowedWin = new Set(['x64', 'arm64']);
             const macRunners = {
               arm64: 'macos-latest',
               x64: 'macos-15-intel',
@@ -140,7 +135,6 @@ jobs:
               const inputs = context.payload.inputs || {};
               sourceRef = String(inputs.source_ref || '').trim();
               if (isTrue(inputs.win_x64)) winArches.push('x64');
-              if (isTrue(inputs.win_ia32)) winArches.push('ia32');
               if (isTrue(inputs.win_arm64)) winArches.push('arm64');
               if (isTrue(inputs.mac_arm64)) macArches.push('arm64');
               if (isTrue(inputs.mac_x64)) macArches.push('x64');
@@ -208,7 +202,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: src-build/package-lock.json
 
@@ -315,7 +309,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: src-build/package-lock.json
 
